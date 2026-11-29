@@ -1,0 +1,123 @@
+name: java
+
+# Builds ghcr.io/<owner>/java:temurin-<major> for every Java Minecraft needs.
+#
+#   push / pull request: build and smoke test, no push
+#   weekly and on demand: rebuild on the newest base image and Ubuntu patches,
+#     push :temurin-<major> and the dated :temurin-<major>-<yyyymmdd>, sign, scan
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1" # Mondays 04:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: java-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 8: up to 1.16 · 11: forks that need it · 17: 1.17 to 1.20.4 · 21: 1.20.5 to 1.21.x · 25: 26.x
+        major: [8, 11, 17, 21, 25]
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+      id-token: write # keyless cosign signing
+      security-events: write # upload trivy results
+      actions: read # upload-sarif reads the workflow run
+    env:
+      PUBLISH: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: image name and date
+        id: name
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/java" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: build amd64 for the smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: java
+          platforms: linux/amd64
+          load: true
+          pull: true
+          build-args: JAVA_MAJOR=${{ matrix.major }}
+          tags: craterium-java:smoke
+          cache-from: type=gha,scope=java-${{ matrix.major }}
+
+      # the panel runs servers like this: own UID, read-only root, no capabilities
+      - name: smoke test
+        run: |
+          mkdir -p data && sudo chown 4242:4242 data
+          docker run --rm --user 4242:4242 --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges -v "$PWD/data:/data" craterium-java:smoke \
+            sh -c 'java -version 2>&1 | tee /data/version.txt && touch /data/write-test'
+          grep -q "version \"\(1\.\)\?${{ matrix.major }}" data/version.txt
+          test "$(docker run --rm craterium-java:smoke id -u)" = 10001
+          test "$(docker run --rm craterium-java:smoke cat /proc/1/comm)" = tini
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        if: env.PUBLISH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: build and push
+        id: build
+        if: env.PUBLISH == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: java
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          build-args: JAVA_MAJOR=${{ matrix.major }}
+          tags: |
+            ${{ steps.name.outputs.image }}:temurin-${{ matrix.major }}
+            ${{ steps.name.outputs.image }}:temurin-${{ matrix.major }}-${{ steps.name.outputs.date }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=java-${{ matrix.major }}
+          cache-to: type=gha,mode=max,scope=java-${{ matrix.major }}
+
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        if: env.PUBLISH == 'true'
+
+      - name: sign image
+        if: env.PUBLISH == 'true'
+        env:
+          REF: ${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$REF"
+
+      - name: vulnerability scan
+        if: env.PUBLISH == 'true'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}
+          format: sarif
+          output: trivy.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0" # report only
+
+      - name: upload scan results
+        if: always() && env.PUBLISH == 'true' && hashFiles('trivy.sarif') != ''
+        uses: github/codeql-action/upload-sarif@24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-java-${{ matrix.major }}
