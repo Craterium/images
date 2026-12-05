@@ -32,8 +32,6 @@ jobs:
       contents: read
       packages: write # push to ghcr.io
       id-token: write # keyless cosign signing
-      security-events: write # upload trivy results
-      actions: read # upload-sarif reads the workflow run
     env:
       PUBLISH: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     steps:
@@ -104,8 +102,11 @@ jobs:
           REF: ${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}
         run: cosign sign --yes "$REF"
 
+      # report only: the image is already pushed and signed; a scanner or
+      # database hiccup must not mark the weekly build as failed
       - name: vulnerability scan
         if: env.PUBLISH == 'true'
+        continue-on-error: true
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}
@@ -115,9 +116,12 @@ jobs:
           ignore-unfixed: true
           exit-code: "0" # report only
 
-      - name: upload scan results
+      # kept as a run artifact (code scanning upload needs GitHub Advanced
+      # Security features this repository does not have enabled)
+      - name: keep scan results
         if: always() && env.PUBLISH == 'true' && hashFiles('trivy.sarif') != ''
-        uses: github/codeql-action/upload-sarif@24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          sarif_file: trivy.sarif
-          category: trivy-java-${{ matrix.major }}
+          name: trivy-java-${{ matrix.major }}
+          path: trivy.sarif
+          retention-days: 30
